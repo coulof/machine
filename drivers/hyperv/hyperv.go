@@ -24,6 +24,19 @@ type Driver struct {
 	MacAddr              string
 	VLanID               int
 	DisableDynamicMemory bool
+
+	// Remote Hyper-V host connection (SSH). When HypervHost is set, all
+	// PowerShell commands are executed on the remote Windows host over SSH
+	// instead of locally. This enables provisioning Hyper-V VMs from a
+	// Linux-based Rancher server.
+	HypervHost       string
+	HypervSSHUser    string
+	HypervSSHKey     string
+	HypervSSHPort    int
+
+	// exec is the PowerShell executor, initialised in PreCreateCheck or
+	// when the driver is loaded from JSON (see initExecutor).
+	exec PowerShellExecutor
 }
 
 const (
@@ -32,6 +45,7 @@ const (
 	defaultCPU                  = 1
 	defaultVLanID               = 0
 	defaultDisableDynamicMemory = false
+	defaultSSHPort              = 22
 )
 
 // NewDriver creates a new Hyper-v driver with default settings.
@@ -41,11 +55,37 @@ func NewDriver(hostName, storePath string) *Driver {
 		MemSize:              defaultMemory,
 		CPU:                  defaultCPU,
 		DisableDynamicMemory: defaultDisableDynamicMemory,
+		HypervSSHPort:        defaultSSHPort,
 		BaseDriver: &drivers.BaseDriver{
 			MachineName: hostName,
 			StorePath:   storePath,
 		},
 	}
+}
+
+// initExecutor sets up the correct PowerShell executor based on whether
+// a remote Hyper-V host has been configured.
+func (d *Driver) initExecutor() {
+	if d.exec != nil {
+		return
+	}
+	if d.HypervHost != "" {
+		port := d.HypervSSHPort
+		if port == 0 {
+			port = defaultSSHPort
+		}
+		d.exec = newSSHExecutor(d.HypervHost, port, d.HypervSSHUser, d.HypervSSHKey)
+		log.Infof("Using remote Hyper-V host %s via SSH (user: %s, port: %d)",
+			d.HypervHost, d.HypervSSHUser, port)
+	} else {
+		d.exec = &localExecutor{}
+		log.Debug("Using local PowerShell executor")
+	}
+}
+
+// isRemote returns true when the driver targets a remote Hyper-V host.
+func (d *Driver) isRemote() bool {
+	return d.HypervHost != ""
 }
 
 // GetCreateFlags registers the flags this driver adds to
@@ -96,6 +136,28 @@ func (d *Driver) GetCreateFlags() []mcnflag.Flag {
 			Usage:  "Disable dynamic memory management setting",
 			EnvVar: "HYPERV_DISABLE_DYNAMIC_MEMORY",
 		},
+		// Remote Hyper-V host flags
+		mcnflag.StringFlag{
+			Name:   "hyperv-host",
+			Usage:  "Remote Hyper-V host to connect to via SSH. When set, all commands run remotely.",
+			EnvVar: "HYPERV_HOST",
+		},
+		mcnflag.StringFlag{
+			Name:   "hyperv-ssh-user",
+			Usage:  "SSH username for the remote Hyper-V host.",
+			EnvVar: "HYPERV_SSH_USER",
+		},
+		mcnflag.StringFlag{
+			Name:   "hyperv-ssh-key",
+			Usage:  "Path to the SSH private key for the remote Hyper-V host.",
+			EnvVar: "HYPERV_SSH_KEY",
+		},
+		mcnflag.IntFlag{
+			Name:   "hyperv-ssh-port",
+			Usage:  "SSH port on the remote Hyper-V host.",
+			Value:  defaultSSHPort,
+			EnvVar: "HYPERV_SSH_PORT",
+		},
 	}
 }
 
@@ -109,6 +171,13 @@ func (d *Driver) SetConfigFromFlags(flags drivers.DriverOptions) error {
 	d.VLanID = flags.Int("hyperv-vlan-id")
 	d.SSHUser = "docker"
 	d.DisableDynamicMemory = flags.Bool("hyperv-disable-dynamic-memory")
+
+	// Remote host settings
+	d.HypervHost = flags.String("hyperv-host")
+	d.HypervSSHUser = flags.String("hyperv-ssh-user")
+	d.HypervSSHKey = flags.String("hyperv-ssh-key")
+	d.HypervSSHPort = flags.Int("hyperv-ssh-port")
+
 	d.SetSwarmConfigFromFlags(flags)
 
 	return nil
@@ -137,7 +206,9 @@ func (d *Driver) GetURL() (string, error) {
 }
 
 func (d *Driver) GetState() (state.State, error) {
-	stdout, err := cmdOut("(", "Hyper-V\\Get-VM", d.MachineName, ").state")
+	d.initExecutor()
+
+	stdout, err := d.exec.CmdOut("(", "Hyper-V\\Get-VM", d.MachineName, ").state")
 	if err != nil {
 		return state.None, fmt.Errorf("Failed to find the VM status")
 	}
@@ -159,23 +230,59 @@ func (d *Driver) GetState() (state.State, error) {
 
 // PreCreateCheck checks that the machine creation process can be started safely.
 func (d *Driver) PreCreateCheck() error {
-	// Check that powershell was found
-	if powershell == "" {
-		return ErrPowerShellNotFound
-	}
+	d.initExecutor()
 
-	// Check that hyperv is installed
-	if err := hypervAvailable(); err != nil {
-		return err
-	}
+	if d.isRemote() {
+		// Remote mode: verify SSH connectivity and Hyper-V availability
+		if d.HypervSSHUser == "" {
+			return fmt.Errorf("--hyperv-ssh-user is required when using --hyperv-host")
+		}
+		if d.HypervSSHKey == "" {
+			return fmt.Errorf("--hyperv-ssh-key is required when using --hyperv-host")
+		}
 
-	// Check that the user is an Administrator
-	isAdmin, err := isAdministrator()
-	if err != nil {
-		return err
-	}
-	if !isAdmin {
-		return ErrNotAdministrator
+		// Test SSH connection
+		log.Infof("Testing SSH connection to %s...", d.HypervHost)
+		stdout, err := d.exec.CmdOut("Write-Output 'SSH_OK'")
+		if err != nil {
+			return fmt.Errorf("cannot connect to remote Hyper-V host %s via SSH: %w", d.HypervHost, err)
+		}
+		resp := parseLines(stdout)
+		if len(resp) < 1 || resp[0] != "SSH_OK" {
+			return fmt.Errorf("unexpected response from remote host: %s", stdout)
+		}
+		log.Infof("SSH connection to %s successful", d.HypervHost)
+
+		// Check that Hyper-V is available on the remote host
+		if err := d.hypervAvailableRemote(); err != nil {
+			return err
+		}
+
+		// Check that the user has appropriate privileges
+		isAdmin, err := d.isAdministratorRemote()
+		if err != nil {
+			return err
+		}
+		if !isAdmin {
+			return ErrNotAdministrator
+		}
+	} else {
+		// Local mode: original checks
+		if powershell == "" {
+			return ErrPowerShellNotFound
+		}
+
+		if err := hypervAvailable(); err != nil {
+			return err
+		}
+
+		isAdmin, err := isAdministrator()
+		if err != nil {
+			return err
+		}
+		if !isAdmin {
+			return ErrNotAdministrator
+		}
 	}
 
 	// Check that there is a virtual switch already configured
@@ -186,11 +293,13 @@ func (d *Driver) PreCreateCheck() error {
 	// Downloading boot2docker to cache should be done here to make sure
 	// that a download failure will not leave a machine half created.
 	b2dutils := mcnutils.NewB2dUtils(d.StorePath)
-	err = b2dutils.UpdateISOCache(d.Boot2DockerURL)
+	err := b2dutils.UpdateISOCache(d.Boot2DockerURL)
 	return err
 }
 
 func (d *Driver) Create() error {
+	d.initExecutor()
+
 	b2dutils := mcnutils.NewB2dUtils(d.StorePath)
 	if err := b2dutils.CopyIsoToMachineDir(d.Boot2DockerURL, d.MachineName); err != nil {
 		return err
@@ -214,7 +323,7 @@ func (d *Driver) Create() error {
 		return err
 	}
 
-	if err := cmd("Hyper-V\\New-VM",
+	if err := d.exec.Cmd("Hyper-V\\New-VM",
 		d.MachineName,
 		"-Path", fmt.Sprintf("'%s'", d.ResolveStorePath(".")),
 		"-SwitchName", quote(virtualSwitch),
@@ -222,7 +331,7 @@ func (d *Driver) Create() error {
 		return err
 	}
 	if d.DisableDynamicMemory {
-		if err := cmd("Hyper-V\\Set-VMMemory",
+		if err := d.exec.Cmd("Hyper-V\\Set-VMMemory",
 			"-VMName", d.MachineName,
 			"-DynamicMemoryEnabled", "$false"); err != nil {
 			return err
@@ -230,7 +339,7 @@ func (d *Driver) Create() error {
 	}
 
 	if d.CPU > 1 {
-		if err := cmd("Hyper-V\\Set-VMProcessor",
+		if err := d.exec.Cmd("Hyper-V\\Set-VMProcessor",
 			d.MachineName,
 			"-Count", fmt.Sprintf("%d", d.CPU)); err != nil {
 			return err
@@ -238,7 +347,7 @@ func (d *Driver) Create() error {
 	}
 
 	if d.MacAddr != "" {
-		if err := cmd("Hyper-V\\Set-VMNetworkAdapter",
+		if err := d.exec.Cmd("Hyper-V\\Set-VMNetworkAdapter",
 			"-VMName", d.MachineName,
 			"-StaticMacAddress", fmt.Sprintf("\"%s\"", d.MacAddr)); err != nil {
 			return err
@@ -246,7 +355,7 @@ func (d *Driver) Create() error {
 	}
 
 	if d.VLanID > 0 {
-		if err := cmd("Hyper-V\\Set-VMNetworkAdapterVlan",
+		if err := d.exec.Cmd("Hyper-V\\Set-VMNetworkAdapterVlan",
 			"-VMName", d.MachineName,
 			"-Access",
 			"-VlanId", fmt.Sprintf("%d", d.VLanID)); err != nil {
@@ -254,13 +363,13 @@ func (d *Driver) Create() error {
 		}
 	}
 
-	if err := cmd("Hyper-V\\Set-VMDvdDrive",
+	if err := d.exec.Cmd("Hyper-V\\Set-VMDvdDrive",
 		"-VMName", d.MachineName,
 		"-Path", quote(d.ResolveStorePath("boot2docker.iso"))); err != nil {
 		return err
 	}
 
-	if err := cmd("Hyper-V\\Add-VMHardDiskDrive",
+	if err := d.exec.Cmd("Hyper-V\\Add-VMHardDiskDrive",
 		"-VMName", d.MachineName,
 		"-Path", quote(diskImage)); err != nil {
 		return err
@@ -271,9 +380,11 @@ func (d *Driver) Create() error {
 }
 
 func (d *Driver) chooseVirtualSwitch() (string, error) {
+	d.initExecutor()
+
 	if d.VSwitch == "" {
 		// Default to the first external switche and in the process avoid DockerNAT
-		stdout, err := cmdOut("(Hyper-V\\Get-VMSwitch -SwitchType External).Name")
+		stdout, err := d.exec.CmdOut("(Hyper-V\\Get-VMSwitch -SwitchType External).Name")
 		if err != nil {
 			return "", err
 		}
@@ -287,7 +398,7 @@ func (d *Driver) chooseVirtualSwitch() (string, error) {
 		return switches[0], nil
 	}
 
-	stdout, err := cmdOut("(Hyper-V\\Get-VMSwitch).Name")
+	stdout, err := d.exec.CmdOut("(Hyper-V\\Get-VMSwitch).Name")
 	if err != nil {
 		return "", err
 	}
@@ -343,7 +454,9 @@ func (d *Driver) waitStopped() error {
 
 // Start starts an host
 func (d *Driver) Start() error {
-	if err := cmd("Hyper-V\\Start-VM", d.MachineName); err != nil {
+	d.initExecutor()
+
+	if err := d.exec.Cmd("Hyper-V\\Start-VM", d.MachineName); err != nil {
 		return err
 	}
 
@@ -359,7 +472,9 @@ func (d *Driver) Start() error {
 
 // Stop stops an host
 func (d *Driver) Stop() error {
-	if err := cmd("Hyper-V\\Stop-VM", d.MachineName); err != nil {
+	d.initExecutor()
+
+	if err := d.exec.Cmd("Hyper-V\\Stop-VM", d.MachineName); err != nil {
 		return err
 	}
 
@@ -374,6 +489,8 @@ func (d *Driver) Stop() error {
 
 // Remove removes an host
 func (d *Driver) Remove() error {
+	d.initExecutor()
+
 	s, err := d.GetState()
 	if err != nil {
 		return err
@@ -385,7 +502,7 @@ func (d *Driver) Remove() error {
 		}
 	}
 
-	return cmd("Hyper-V\\Remove-VM", d.MachineName, "-Force")
+	return d.exec.Cmd("Hyper-V\\Remove-VM", d.MachineName, "-Force")
 }
 
 // Restart stops and starts an host
@@ -400,7 +517,9 @@ func (d *Driver) Restart() error {
 
 // Kill force stops an host
 func (d *Driver) Kill() error {
-	if err := cmd("Hyper-V\\Stop-VM", d.MachineName, "-TurnOff"); err != nil {
+	d.initExecutor()
+
+	if err := d.exec.Cmd("Hyper-V\\Stop-VM", d.MachineName, "-TurnOff"); err != nil {
 		return err
 	}
 
@@ -414,6 +533,8 @@ func (d *Driver) Kill() error {
 }
 
 func (d *Driver) GetIP() (string, error) {
+	d.initExecutor()
+
 	s, err := d.GetState()
 	if err != nil {
 		return "", err
@@ -422,7 +543,7 @@ func (d *Driver) GetIP() (string, error) {
 		return "", drivers.ErrHostIsNotRunning
 	}
 
-	stdout, err := cmdOut("((", "Hyper-V\\Get-VM", d.MachineName, ").networkadapters[0]).ipaddresses[0]")
+	stdout, err := d.exec.CmdOut("((", "Hyper-V\\Get-VM", d.MachineName, ").networkadapters[0]).ipaddresses[0]")
 	if err != nil {
 		return "", err
 	}
@@ -441,22 +562,36 @@ func (d *Driver) publicSSHKeyPath() string {
 
 // generateDiskImage creates a small fixed vhd, put the tar in, convert to dynamic, then resize
 func (d *Driver) generateDiskImage() (string, error) {
+	d.initExecutor()
+
 	diskImage := d.ResolveStorePath("disk.vhd")
 	fixed := d.ResolveStorePath("fixed.vhd")
 
 	// Resizing vhds requires administrator privileges
 	// incase the user is only a hyper-v admin then create the disk at the target size to avoid resizing.
-	isWindowsAdmin, err := isWindowsAdministrator()
-	if err != nil {
-		return "", err
+	isWindowsAdmin := false
+	if d.isRemote() {
+		// For remote, check via SSH
+		admin, err := d.isAdministratorRemote()
+		if err != nil {
+			return "", err
+		}
+		isWindowsAdmin = admin
+	} else {
+		admin, err := isWindowsAdministrator()
+		if err != nil {
+			return "", err
+		}
+		isWindowsAdmin = admin
 	}
+
 	fixedDiskSize := "10MB"
 	if !isWindowsAdmin {
 		fixedDiskSize = toMb(d.DiskSize)
 	}
 
 	log.Infof("Creating VHD")
-	if err := cmd("Hyper-V\\New-VHD", "-Path", quote(fixed), "-SizeBytes", fixedDiskSize, "-Fixed"); err != nil {
+	if err := d.exec.Cmd("Hyper-V\\New-VHD", "-Path", quote(fixed), "-SizeBytes", fixedDiskSize, "-Fixed"); err != nil {
 		return "", err
 	}
 
@@ -478,12 +613,12 @@ func (d *Driver) generateDiskImage() (string, error) {
 	}
 	file.Close()
 
-	if err := cmd("Hyper-V\\Convert-VHD", "-Path", quote(fixed), "-DestinationPath", quote(diskImage), "-VHDType", "Dynamic", "-DeleteSource"); err != nil {
+	if err := d.exec.Cmd("Hyper-V\\Convert-VHD", "-Path", quote(fixed), "-DestinationPath", quote(diskImage), "-VHDType", "Dynamic", "-DeleteSource"); err != nil {
 		return "", err
 	}
 
 	if isWindowsAdmin {
-		if err := cmd("Hyper-V\\Resize-VHD", "-Path", quote(diskImage), "-SizeBytes", toMb(d.DiskSize)); err != nil {
+		if err := d.exec.Cmd("Hyper-V\\Resize-VHD", "-Path", quote(diskImage), "-SizeBytes", toMb(d.DiskSize)); err != nil {
 			return "", err
 		}
 	}
